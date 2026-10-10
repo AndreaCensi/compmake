@@ -44,3 +44,11 @@
 + #text("Publish an ordinary corrected compatible Compmake release, then verify its immutable wheel metadata and the same affected native wheel-only dependency closure through normal installed tools. Merely changing the source or handling the diagnostic better does not satisfy the release prerequisite.")
 + #text("Keep the PEP508 native resolver limitation OPS-166 explicit if target/extra markers are selected as part of the contract; do not treat a marker in source as proof of target-aware closure when the installed resolver ignores it.")
 + #text("No deletions, forced board binding, speculative source repairs, custom patched artifacts or bypasses are authorized by this tracking task.")
+
+=== Final source-CI follow-through <audit:compmake-pyreadline-final-source-ci>
+
+#text("Final authoritative PR246 head70f8558e1165c2e5b778964292d7acdd24f1888f, pipeline4789 job9198 remains failed at pre-circle-tests. All58 preparation controls pass, then actual wheel_resolve child1 correctly reports no_matching_distribution (287stderr bytes; no signal/timeout/overflow); cleanup is verified. Generator/canonical execution and source nose2 did not run. All five native artifacts match exact source/tree and acquired body hashes. Private pip streams are destroyed by the privacy contract: Compmake operand/source attribution remains the separate read-only replay and published-wheel proof above, not an inferred raw final-CI message.")
+
+#text("Safe authoritative follow-through receipt: /Volumes/work3/zupermind/z7-stage-lupa/zuper-utils-build-v7.worktree.OPS-144.z7-stage-v7-2610-OPS-144-source-ci-correction/tmp/source-ci-correction/final-source-ci-followthrough.safe.json")
+
+#link("https://app.circleci.com/pipelines/github/zupermind/zuper-utils-build/4789/workflows/3aeadf35-14de-4950-af70-a31544798a1a/jobs/9198")[Final preparation failure]
