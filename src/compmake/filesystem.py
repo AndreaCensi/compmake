@@ -1,5 +1,6 @@
 import os
 import pickle
+import random
 import sqlite3
 import stat
 import time
@@ -42,6 +43,34 @@ StorageKey = NewType("StorageKey", str)
 
 DEBUG_STORAGE = False
 
+# SQLite concurrency and durability settings for multi-process compmake storage (MCDP-1674).
+SQLITE_TIMEOUT_SECONDS = 60.0
+SQLITE_BUSY_TIMEOUT_MS = 60_000
+SQLITE_WAL_AUTOCHECKPOINT_PAGES = 1000
+SQLITE_RETRY_ATTEMPTS = 8
+SQLITE_RETRY_BASE_SLEEP_SECONDS = 0.02
+SQLITE_RETRY_MAX_SLEEP_SECONDS = 1.0
+
+
+def _is_sqlite_locked_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True when an OperationalError reflects a transient SQLite lock or busy condition."""
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _run_with_sqlite_retry[X](op: Callable[[], X]) -> X:
+    """Execute a single idempotent SQLite operation, retrying with jittered backoff on lock/busy errors."""
+    for attempt in range(SQLITE_RETRY_ATTEMPTS):
+        try:
+            return op()
+        except sqlite3.OperationalError as exc:
+            # Propagate non-lock errors immediately and stop once retry budget is exhausted.
+            if not _is_sqlite_locked_error(exc) or attempt + 1 >= SQLITE_RETRY_ATTEMPTS:
+                raise
+            delay = min(SQLITE_RETRY_MAX_SLEEP_SECONDS, SQLITE_RETRY_BASE_SLEEP_SECONDS * (2**attempt))
+            time.sleep(delay * (0.5 + random.random()))
+    raise RuntimeError("unreachable")
+
 
 class StorageFilesystem:
     basepath: DirPath
@@ -61,18 +90,10 @@ class StorageFilesystem:
         existed = os.path.exists(self.fn)
         if not existed:
             logger.info(f"The database {self.fn!r} did not exist: creating.")
-        self.con = sqlite3.connect(self.fn, timeout=15)
-        if not existed:
-            with self.cursor("create") as cur:
-                sql = """
-                create table fs_blobs(blob_key text not null primary key , blob_value blob)
-                """
-                cur.execute(sql)
-                # sql = """
-                # create index blob_keys on fs_blobs(blob_key);
-                # """
-                # cur.execute(sql)
-                self.con.commit()
+        # Use autocommit (isolation_level=None) so single statements never open implicit DEFERRED
+        # transactions that fail immediately on read-to-write lock upgrade without waiting for busy_timeout.
+        self.con = sqlite3.connect(self.fn, timeout=SQLITE_TIMEOUT_SECONDS, isolation_level=None)
+        self._configure_sqlite()
 
         self.method = "pickle"
         # self.method = method= "dill"
@@ -93,6 +114,30 @@ class StorageFilesystem:
 
         # create a bunch of files that contain shortcuts
         create_scripts(self.basepath)
+
+    def _configure_sqlite(self) -> None:
+        """Configure WAL mode, NORMAL sync, busy_timeout, and ensure the schema exists without races."""
+        # Set busy_timeout first so concurrent PRAGMA and DDL statements wait rather than failing immediately.
+        self.con.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+
+        # Enable WAL so readers and writers do not block each other; NORMAL sync avoids per-write fsyncs.
+        def _set_pragmas() -> None:
+            self.con.execute("PRAGMA journal_mode = WAL")
+            self.con.execute("PRAGMA synchronous = NORMAL")
+            self.con.execute(f"PRAGMA wal_autocheckpoint = {SQLITE_WAL_AUTOCHECKPOINT_PAGES}")
+
+        _run_with_sqlite_retry(_set_pragmas)
+
+        # Use IF NOT EXISTS so concurrent first-time opens never race on table creation.
+        def _create_table() -> None:
+            with self.cursor("create") as cur:
+                cur.execute(
+                    """
+                    create table if not exists fs_blobs(blob_key text not null primary key , blob_value blob)
+                    """
+                )
+
+        _run_with_sqlite_retry(_create_table)
 
     @contextmanager
     def session(self) -> "Iterator[StorageFilesystemSession]":
@@ -130,9 +175,12 @@ class StorageFilesystem:
         return f"FilesystemDB({self.basepath!r};{self.file_extension})"
 
     def fetchone(self, sql: str, args: TM[Any], *, desc: str | None = "") -> TM[object] | None:
-        with self.cursor(f"{desc}/fetchone") as cur:
-            cur.execute(sql, args)
-            return cur.fetchone()
+        def _op() -> TM[object] | None:
+            with self.cursor(f"{desc}/fetchone") as cur:
+                cur.execute(sql, args)
+                return cur.fetchone()
+
+        return _run_with_sqlite_retry(_op)
 
     @track_time
     def sizeof(self, key: StorageKey) -> int:
@@ -230,18 +278,24 @@ class StorageFilesystem:
         insert into fs_blobs(blob_key, blob_value) values (?, ?)
         on conflict(blob_key) do update set blob_value = excluded.blob_value
         """
-        with self.cursor(f"{key}/insert") as cur:
-            cur.execute(sql, (key, data))
-            self.con.commit()
+
+        def _op() -> None:
+            with self.cursor(f"{key}/insert") as cur:
+                cur.execute(sql, (key, data))
+
+        _run_with_sqlite_retry(_op)
 
     @track_time
     def __delitem__(self, key: StorageKey) -> None:
         sql = """
         delete from fs_blobs where blob_key = ?
         """
-        with self.cursor(f"{key}/delete") as cur:
-            cur.execute(sql, (key,))
-            self.con.commit()
+
+        def _op() -> None:
+            with self.cursor(f"{key}/delete") as cur:
+                cur.execute(sql, (key,))
+
+        _run_with_sqlite_retry(_op)
 
         # filename = self.filename_for_key(key)
         # if not os.path.exists(filename):
@@ -262,12 +316,12 @@ class StorageFilesystem:
         sql = """
             select blob_key from fs_blobs
         """
-        with self.cursor("keys0") as cur:
-            cur.execute(sql)
+        def _op() -> list[tuple[StorageKey]]:
+            with self.cursor("keys0") as cur:
+                cur.execute(sql)
+                return cur.fetchall()
 
-            # iterate over the results
-            # without loading them all in memory
-            rows = cur.fetchall()
+        rows = _run_with_sqlite_retry(_op)
 
         for row in rows:
             yield row[0]
@@ -304,13 +358,12 @@ explain query plan select sum(1) from fs_blobs where blob_key like 'cm-job-ct-mc
         
         
         """
-        with self.cursor(f"keys_match/{wildcard}") as cur:
-            cur.execute(sql, (wildcard,))
+        def _op() -> list[tuple[StorageKey]]:
+            with self.cursor(f"keys_match/{wildcard}") as cur:
+                cur.execute(sql, (wildcard,))
+                return cur.fetchall()
 
-            # iterate over the results
-            # without loading them all in memory
-
-            res = cur.fetchall()
+        res = _run_with_sqlite_retry(_op)
         for row in res:
             yield row[0]
 
@@ -393,8 +446,11 @@ class StorageFilesystemSession(StorageFilesystemSessionInterface):
         return blob_value_ is not None
 
     def _fetchone(self, sql: str, args: TM[Any], *, desc: str | None = "") -> object:
-        self.cursor.execute(sql, args)
-        return self.cursor.fetchone()
+        def _op() -> object:
+            self.cursor.execute(sql, args)
+            return self.cursor.fetchone()
+
+        return _run_with_sqlite_retry(_op)
 
     def get_one(self, key: StorageKey) -> object:
         return get_one(self.cursor, key, self.db.method)
@@ -410,10 +466,11 @@ class StorageFilesystemSession(StorageFilesystemSessionInterface):
             select blob_key from fs_blobs where blob_key glob ? 
         """
 
-        self.cursor.execute(sql, (pattern,))
+        def _op() -> list[X]:
+            self.cursor.execute(sql, (pattern,))
+            return [my_key2x(row[0]) for row in self.cursor]
 
-        jobs = [my_key2x(row[0]) for row in self.cursor]
-        return jobs
+        return _run_with_sqlite_retry(_op)
 
 
 def get_one(cursor: sqlite3.Cursor, key: StorageKey, method: str):
@@ -425,8 +482,11 @@ def get_one(cursor: sqlite3.Cursor, key: StorageKey, method: str):
                  select blob_value from fs_blobs where blob_key = ?
           """
 
-    cursor.execute(sql, (key,))
-    blob_value_ = cursor.fetchone()
+    def _op() -> tuple[bytes] | None:
+        cursor.execute(sql, (key,))
+        return cursor.fetchone()
+
+    blob_value_ = _run_with_sqlite_retry(_op)
     if blob_value_ is None:
         raise KeyError(key)
     (data,) = blob_value_
