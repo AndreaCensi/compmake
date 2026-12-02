@@ -11,7 +11,8 @@ from zuper_commons.text import wildcard_to_regexp
 
 from compmake import StorageFilesystem
 from compmake import StorageKey
-from compmake.filesystem import SQLITE_BUSY_TIMEOUT_MS
+from compmake.filesystem import SQLITE_CONNECT_TIMEOUT_SECONDS
+from compmake.filesystem import SQLITE_WAL_AUTOCHECKPOINT_PAGES
 from compmake.filesystem import _run_with_sqlite_retry
 
 from .utils import Env
@@ -84,17 +85,19 @@ def _mp_storage_worker(basepath: str, worker_id: int, count: int) -> None:
 
 @run_with_env
 async def test_sqlite_wal_and_autocommit_configured(env: Env) -> None:
-    """Verify StorageFilesystem enables WAL mode, NORMAL sync, busy_timeout, and autocommit (MCDP-1674)."""
+    """Verify StorageFilesystem enables WAL mode, NORMAL sync, short C busy_timeout, autocheckpoint, and autocommit (MCDP-1674)."""
     # Autocommit avoids implicit DEFERRED transactions that fail immediately on read->write upgrade.
     my_assert_equal(env.db.con.isolation_level, None)
     # Query active SQLite PRAGMAs on the opened connection.
     journal_mode = env.db.con.execute("PRAGMA journal_mode").fetchone()[0]
     synchronous = env.db.con.execute("PRAGMA synchronous").fetchone()[0]
     busy_timeout = env.db.con.execute("PRAGMA busy_timeout").fetchone()[0]
+    autocheckpoint = env.db.con.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
     my_assert_equal(str(journal_mode).lower(), "wal")
     # PRAGMA synchronous = NORMAL reports integer 1.
     my_assert_equal(synchronous, 1)
-    my_assert_equal(busy_timeout, SQLITE_BUSY_TIMEOUT_MS)
+    my_assert_equal(busy_timeout, int(SQLITE_CONNECT_TIMEOUT_SECONDS * 1000))
+    my_assert_equal(autocheckpoint, SQLITE_WAL_AUTOCHECKPOINT_PAGES)
 
 
 def test_sqlite_retry_recovers_from_transient_lock() -> None:

@@ -197,8 +197,9 @@ def mark_as_blocked(job_id: CMJobID, db: StorageFilesystem, dependency: CMJobID 
     cache = Cache(Cache.BLOCKED)
     exception = f"Failure of dependency {dependency!r}"
     backtrace = ""
-    set_job_cache(job_id, cache, db=db)
-    set_job_backtrace_exception(job_id, db, exception=exception, backtrace=backtrace)
+    with db.write_transaction():
+        set_job_cache(job_id, cache, db=db)
+        set_job_backtrace_exception(job_id, db, exception=exception, backtrace=backtrace)
 
 
 def mark_as_notstarted(job_id: CMJobID, db: StorageFilesystem) -> None:  # XXX
@@ -218,8 +219,10 @@ def mark_as_done(job_id: CMJobID, db: StorageFilesystem, result: object) -> None
     cache.int_load_results = cache.int_make = cache.int_save_results = i
     cache.result_type = getattr(type(result), "___name__", repr(type(result)))
     cache.result_type_qual = type(result).__module__ + "." + type(result).__qualname__
-    set_job_cache(job_id, cache, db)
-    set_job_userobject(job_id, result, db)
+    # Commit userobject and DONE cache state atomically so no reader sees DONE without its result blob.
+    with db.write_transaction():
+        set_job_userobject(job_id, result, db)
+        set_job_cache(job_id, cache, db)
 
 
 def mark_as_failed(
@@ -1061,45 +1064,25 @@ def comp_[**P, X](
 
                 #     if True or c.defined_by == ['root']:
 
-    for child in children:
-        db_job_add_parent_relation(child=child, parent=job_id, db=db)
+    # Commit parent edges, job args, and job metadata atomically in one write transaction.
+    redefined_reason: str | None = None
+    with db.write_transaction():
+        for child in children:
+            db_job_add_parent_relation(child=child, parent=job_id, db=db)
 
-    if context.get_compmake_config("check_params") and job_exists(job_id, db):
-        # OK, this is going to be black magic.
-        # We want to load the previous job definition,
-        # however, by unpickling(), it will start
-        # __import__()ing the modules, perhaps
-        # even the one that is calling us.
-        # What happens, then is that it will try to
-        # add another time this computation recursively.
-        # What we do, is that we temporarely switch to
-        # slave mode, so that recursive calls to comp()
-        # are disabled.
-        #             old_status = get_compmake_status()
-        #             set_compmake_status(
-        # CompmakeConstants.compmake_status_slave)
-        all_args_old = get_job_args(job_id, db=db)
-        #             set_compmake_status(old_status)
-        same, reason = same_computation(all_args, all_args_old)
+        if context.get_compmake_config("check_params") and job_exists(job_id, db):
+            all_args_old = get_job_args(job_id, db=db)
+            same, reason = same_computation(all_args, all_args_old)
+            if not same:
+                cq = CacheQueryDB(db)  # FIXME was not needed before
+                clean_targets([job_id], db, cq=cq)
+                redefined_reason = reason
 
-        if not same:
-            # print('different job, cleaning cache:\n%s  ' % reason)
-            cq = CacheQueryDB(db)  # FIXME was not needed before
-            clean_targets([job_id], db, cq=cq)
-            #             if job_cache_exists(job_id, db):
-            #                 delete_job_cache(job_id, db)
-            publish(context, "job-redefined", job_id=job_id, reason=reason)
-        else:
-            # print('ok, same job')
-            pass
-            # XXX TODO clean the cache
-            #             else:
-            #                 publish(context, 'job-already-defined',
-            # job_id=job_id)
+        set_job_args(job_id, all_args, db=db)
+        set_job(job_id, c, db=db)
 
-    set_job_args(job_id, all_args, db=db)
-
-    set_job(job_id, c, db=db)
+    if redefined_reason is not None:
+        publish(context, "job-redefined", job_id=job_id, reason=redefined_reason)
     publish(context, "job-defined", job_id=job_id)
 
     return Promise(job_id)

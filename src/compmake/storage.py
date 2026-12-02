@@ -16,7 +16,6 @@ from zuper_commons.types import check_isinstance
 
 from compmake_utils.pickle_frustration import pickle_main_context_load
 
-from . import COMPMAKE_DEBUG
 from .exceptions import CompmakeBug
 from .exceptions import CompmakeDBError
 from .exceptions import CompmakeException
@@ -234,10 +233,11 @@ def set_job_backtrace_exception(
     exception: str,
     backtrace: str,
 ) -> None:
-    o = get_job_eod(job_id, db)
-    o.exception = exception
-    o.backtrace = backtrace
-    set_job_eod(job_id, o, db)
+    with db.write_transaction():
+        o = get_job_eod(job_id, db)
+        o.exception = exception
+        o.backtrace = backtrace
+        set_job_eod(job_id, o, db)
 
 
 def set_job_stdout_stderr(
@@ -247,10 +247,11 @@ def set_job_stdout_stderr(
     stdout: str,
     stderr: str,
 ) -> None:
-    o = get_job_eod(job_id, db)
-    o.stdout = stdout
-    o.stderr = stderr
-    set_job_eod(job_id, o, db)
+    with db.write_transaction():
+        o = get_job_eod(job_id, db)
+        o.stdout = stdout
+        o.stderr = stderr
+        set_job_eod(job_id, o, db)
 
 
 def delete_job_cache(job_id: CMJobID, db: StorageFilesystem) -> None:
@@ -359,62 +360,45 @@ def delete_job_args(job_id: CMJobID, db: StorageFilesystem) -> None:
 
 
 def delete_all_job_data(job_id: CMJobID, db: StorageFilesystem) -> None:
-    # print('deleting_all_job_data(%r)' % job_id)
-    if job_exists(job_id=job_id, db=db):
-        delete_job(job_id=job_id, db=db)
-    if job_args_exists(job_id=job_id, db=db):
-        delete_job_args(job_id=job_id, db=db)
-    if job_userobject_exists(job_id=job_id, db=db):
-        delete_job_userobject(job_id=job_id, db=db)
-    if job_cache_exists(job_id=job_id, db=db):
-        delete_job_cache(job_id=job_id, db=db)
+    # Delete all blobs for job_id atomically so concurrent readers never observe half-deleted jobs.
+    with db.write_transaction():
+        if job_exists(job_id=job_id, db=db):
+            delete_job(job_id=job_id, db=db)
+        if job_args_exists(job_id=job_id, db=db):
+            delete_job_args(job_id=job_id, db=db)
+        if job_userobject_exists(job_id=job_id, db=db):
+            delete_job_userobject(job_id=job_id, db=db)
+        if job_cache_exists(job_id=job_id, db=db):
+            delete_job_cache(job_id=job_id, db=db)
 
 
-# These are delicate and should be implemented differently
 def db_job_add_dynamic_children(
     job_id: CMJobID, children: Collection[CMJobID], returned_by: CMJobID, db: StorageFilesystem
 ) -> None:
-    job = get_job(job_id, db)
-    if returned_by not in job.children:
-        msg = f"{job_id!r} does not know it has child  {returned_by!r}"
-        raise CompmakeBug(msg)
+    # Serialize the read-modify-write under BEGIN IMMEDIATE so concurrent writers cannot lose dynamic children.
+    with db.write_transaction():
+        job = get_job(job_id, db)
+        if returned_by not in job.children:
+            msg = f"{job_id!r} does not know it has child  {returned_by!r}"
+            raise CompmakeBug(msg)
 
-    job.children.update(children)
-    job.dynamic_children[returned_by] = set(children)
-    set_job(job_id, job, db)
-    if COMPMAKE_DEBUG:
-        job2 = get_job(job_id, db)
-        assert job2.children == job.children, "Race condition"
-        assert job2.dynamic_children == job.dynamic_children, "Race condition"
+        job.children.update(children)
+        job.dynamic_children[returned_by] = set(children)
+        set_job(job_id, job, db)
 
 
 def db_job_add_parent(db: StorageFilesystem, job_id: CMJobID, parent: CMJobID) -> None:
-    j = get_job(job_id, db)
-    # print('%s old parents list: %s' % (d, j.parents))
-    j.parents.add(parent)
-    set_job(job_id, j, db)
-    if COMPMAKE_DEBUG:
-        j2 = get_job(job_id, db)
-        assert j2.parents == j.parents, "Race condition"  # FIXME
+    # Serialize the read-modify-write under BEGIN IMMEDIATE so concurrent writers cannot lose parent edges.
+    with db.write_transaction():
+        j = get_job(job_id, db)
+        j.parents.add(parent)
+        set_job(job_id, j, db)
 
 
 def db_job_add_parent_relation(child: CMJobID, parent: CMJobID, db: StorageFilesystem) -> None:
-    child_comp = get_job(child, db=db)
-    orig = set(child_comp.parents)
-    want = orig | {parent}
-    # alright, need to take care of race condition
-    while True:
-        # Try to write
-        child_comp.parents = want
-        set_job(child, child_comp, db=db)
-        # now read back
+    # Serialize the read-modify-write under BEGIN IMMEDIATE so concurrent dynamic definers never lose parent edges.
+    with db.write_transaction():
         child_comp = get_job(child, db=db)
-        if child_comp.parents != want:
-            print(f"race condition for parents of {child}")
-            print(f"orig: {orig}")
-            print(f"want: {want}")
-            print(f"now: {child_comp.parents}")
-            # add the children of the other racers as well
-            want = want | child_comp.parents
-        else:
-            break
+        if parent not in child_comp.parents:
+            child_comp.parents.add(parent)
+            set_job(child, child_comp, db=db)

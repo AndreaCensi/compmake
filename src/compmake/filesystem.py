@@ -10,8 +10,11 @@ from abc import abstractmethod
 from asyncio import CancelledError
 from collections.abc import Callable
 from collections.abc import Iterator
+from contextlib import suppress
 from typing import Any
 from typing import NewType
+from typing import Self
+from urllib.parse import quote
 
 import dill
 from zuper_commons.fs import DirPath
@@ -44,89 +47,130 @@ StorageKey = NewType("StorageKey", str)
 DEBUG_STORAGE = False
 
 # SQLite concurrency and durability settings for multi-process compmake storage (MCDP-1674).
-SQLITE_TIMEOUT_SECONDS = 60.0
-SQLITE_BUSY_TIMEOUT_MS = 60_000
+# Keep the per-statement C busy handler short so the wall-clock retry budget is strictly bounded.
+SQLITE_CONNECT_TIMEOUT_SECONDS = 0.5
+SQLITE_DEFAULT_LOCK_TIMEOUT_SECONDS = 30.0
 SQLITE_WAL_AUTOCHECKPOINT_PAGES = 1000
-SQLITE_RETRY_ATTEMPTS = 8
-SQLITE_RETRY_BASE_SLEEP_SECONDS = 0.02
-SQLITE_RETRY_MAX_SLEEP_SECONDS = 1.0
+SQLITE_RETRY_BASE_SLEEP_SECONDS = 0.01
+SQLITE_RETRY_MAX_SLEEP_SECONDS = 0.25
 
 
 def _is_sqlite_locked_error(exc: sqlite3.OperationalError) -> bool:
     """Return True when an OperationalError reflects a transient SQLite lock or busy condition."""
+    errcode = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(errcode, int) and errcode != 0:
+        return (errcode & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    # Fallback for synthetic OperationalError instances raised without an underlying C error code.
     msg = str(exc).lower()
     return "locked" in msg or "busy" in msg
 
 
-def _run_with_sqlite_retry[X](op: Callable[[], X]) -> X:
-    """Execute a single idempotent SQLite operation, retrying with jittered backoff on lock/busy errors."""
-    for attempt in range(SQLITE_RETRY_ATTEMPTS):
+def _run_with_sqlite_retry[X](
+    op: Callable[[], X],
+    *,
+    timeout_seconds: float = SQLITE_DEFAULT_LOCK_TIMEOUT_SECONDS,
+) -> X:
+    """Execute a single idempotent SQLite operation, retrying until timeout_seconds on lock/busy errors."""
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    attempt = 0
+    while True:
         try:
             return op()
         except sqlite3.OperationalError as exc:
-            # Propagate non-lock errors immediately and stop once retry budget is exhausted.
-            if not _is_sqlite_locked_error(exc) or attempt + 1 >= SQLITE_RETRY_ATTEMPTS:
+            now = time.monotonic()
+            # Propagate non-lock errors immediately and stop once the wall-clock deadline is reached.
+            if not _is_sqlite_locked_error(exc) or now >= deadline:
                 raise
-            delay = min(SQLITE_RETRY_MAX_SLEEP_SECONDS, SQLITE_RETRY_BASE_SLEEP_SECONDS * (2**attempt))
-            time.sleep(delay * (0.5 + random.random()))
-    raise RuntimeError("unreachable")
+            raw_delay = min(SQLITE_RETRY_MAX_SLEEP_SECONDS, SQLITE_RETRY_BASE_SLEEP_SECONDS * (2**attempt))
+            sleep_for = min(deadline - now, raw_delay * (0.5 + random.random()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+            attempt += 1
 
 
 class StorageFilesystem:
     basepath: DirPath
     method: str
     """ `pickle` or `dill` """
-    file_extension: str
+    read_only: bool
+    lock_timeout_seconds: float
 
-    def __init__(self, basepath: DirPath, compress: bool = True):
+    def __init__(
+        self,
+        basepath: DirPath,
+        compress: bool = True,
+        *,
+        read_only: bool = False,
+        lock_timeout_seconds: float = SQLITE_DEFAULT_LOCK_TIMEOUT_SECONDS,
+    ):
         if not compress:
             raise Exception()
         self.ncursor = 0
         self.nsessions = 0
+        self.read_only = read_only
+        self.lock_timeout_seconds = lock_timeout_seconds
+        self._pid = os.getpid()
+        self._tx_depth = 0
+        self._closed = False
         self.basepath = realpath(basepath)
-        if not os.path.exists(self.basepath):
+        if not read_only and not os.path.exists(self.basepath):
             os.makedirs(self.basepath, exist_ok=True)
         self.fn = os.path.join(self.basepath, "db.sqlite")
-        existed = os.path.exists(self.fn)
-        if not existed:
+        if not read_only and not os.path.exists(self.fn):
             logger.info(f"The database {self.fn!r} did not exist: creating.")
+
         # Use autocommit (isolation_level=None) so single statements never open implicit DEFERRED
-        # transactions that fail immediately on read-to-write lock upgrade without waiting for busy_timeout.
-        self.con = sqlite3.connect(self.fn, timeout=SQLITE_TIMEOUT_SECONDS, isolation_level=None)
-        self._configure_sqlite()
+        # transactions that fail immediately on read-to-write lock upgrade; multi-step ops use write_transaction().
+        connect_timeout = min(SQLITE_CONNECT_TIMEOUT_SECONDS, max(0.05, lock_timeout_seconds))
+        if read_only:
+            # On read-only directories where SQLite cannot create -shm for WAL, use immutable=1 when no active WAL exists.
+            wal_path = f"{self.fn}-wal"
+            wal_has_data = os.path.exists(wal_path) and os.path.getsize(wal_path) > 0
+            dir_writable = os.access(self.basepath, os.W_OK)
+            uri_params = "mode=ro" if (dir_writable or wal_has_data) else "mode=ro&immutable=1"
+            uri = f"file:{quote(self.fn, safe='/')}?{uri_params}"
+            self.con = sqlite3.connect(uri, uri=True, timeout=connect_timeout, isolation_level=None)
+        else:
+            self.con = sqlite3.connect(self.fn, timeout=connect_timeout, isolation_level=None)
 
         self.method = "pickle"
-        # self.method = method= "dill"
-        # check_format = False  # XXX: quadratic complexity!
-        # others = []
-        # if compress:
-        #     self.file_extension = f".{method}.gz"
-        #     if check_format:
-        #         others = list(self.keys0(f".{method}"))
-        # else:
-        #     self.file_extension = f".{method}"
-        #     if check_format:
-        #         others = list(self.keys0(f".{method}.gz"))
-        # if others:
-        #     msg = f"Extension is {self.file_extension} but found {len(others)} files with other extension."
-        #     msg += f" Check that you did not use compress = {not compress} somewhere else."
-        #     raise ZException(msg, others=others)
+        try:
+            if not read_only:
+                self._configure_sqlite()
+                # Create shortcut scripts once per database directory rather than rewriting 21 files on every worker open.
+                if not os.path.exists(joinf(self.basepath, "cm-memray")):
+                    create_scripts(self.basepath)
+        except BaseException:
+            self._closed = True
+            self.con.close()
+            raise
 
-        # create a bunch of files that contain shortcuts
-        create_scripts(self.basepath)
+    def _check_pid(self) -> None:
+        """Fail loudly if a StorageFilesystem opened in a parent process is used after fork()."""
+        cur_pid = os.getpid()
+        if cur_pid != self._pid:
+            raise RuntimeError(
+                f"StorageFilesystem opened in pid {self._pid} must not be used after fork() in pid {cur_pid}."
+            )
 
     def _configure_sqlite(self) -> None:
-        """Configure WAL mode, NORMAL sync, busy_timeout, and ensure the schema exists without races."""
-        # Set busy_timeout first so concurrent PRAGMA and DDL statements wait rather than failing immediately.
-        self.con.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+        """Configure WAL mode (when supported), matching synchronous level, and ensure schema exists without races."""
 
-        # Enable WAL so readers and writers do not block each other; NORMAL sync avoids per-write fsyncs.
-        def _set_pragmas() -> None:
-            self.con.execute("PRAGMA journal_mode = WAL")
-            self.con.execute("PRAGMA synchronous = NORMAL")
-            self.con.execute(f"PRAGMA wal_autocheckpoint = {SQLITE_WAL_AUTOCHECKPOINT_PAGES}")
+        def _setup_journal_and_sync() -> None:
+            row = self.con.execute("PRAGMA journal_mode").fetchone()
+            cur_mode = str(row[0]).lower() if row is not None else ""
+            if cur_mode != "wal":
+                res = self.con.execute("PRAGMA journal_mode = WAL").fetchone()
+                cur_mode = str(res[0]).lower() if res is not None else ""
+            if cur_mode == "wal":
+                # NORMAL sync is crash-safe in WAL mode without per-write fsync stalls.
+                self.con.execute("PRAGMA synchronous = NORMAL")
+                self.con.execute(f"PRAGMA wal_autocheckpoint = {SQLITE_WAL_AUTOCHECKPOINT_PAGES}")
+            else:
+                # If the filesystem declined WAL mode, keep FULL sync so rollback-journal durability is preserved.
+                self.con.execute("PRAGMA synchronous = FULL")
 
-        _run_with_sqlite_retry(_set_pragmas)
+        _run_with_sqlite_retry(_setup_journal_and_sync, timeout_seconds=self.lock_timeout_seconds)
 
         # Use IF NOT EXISTS so concurrent first-time opens never race on table creation.
         def _create_table() -> None:
@@ -137,16 +181,77 @@ class StorageFilesystem:
                     """
                 )
 
-        _run_with_sqlite_retry(_create_table)
+        _run_with_sqlite_retry(_create_table, timeout_seconds=self.lock_timeout_seconds)
+
+    def __enter__(self) -> Self:
+        self._check_pid()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[None]:
+        """Run multi-statement read-modify-write sequences atomically inside a single BEGIN IMMEDIATE transaction."""
+        self._check_pid()
+        if self.read_only:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        if self._tx_depth > 0:
+            # Re-entrant call: participate in the already-open write transaction.
+            self._tx_depth += 1
+            try:
+                yield
+            finally:
+                self._tx_depth -= 1
+            return
+
+        # Acquire the single-writer lock up front so read-modify-write sequences cannot interleave or deadlock.
+        _run_with_sqlite_retry(
+            lambda: self.con.execute("BEGIN IMMEDIATE"),
+            timeout_seconds=self.lock_timeout_seconds,
+        )
+        self._tx_depth = 1
+        committed = False
+        try:
+            yield
+            self.con.execute("COMMIT")
+            committed = True
+        finally:
+            self._tx_depth = 0
+            if not committed:
+                with suppress(sqlite3.Error):
+                    self.con.execute("ROLLBACK")
 
     @contextmanager
     def session(self) -> "Iterator[StorageFilesystemSession]":
+        """Open a read session pinned to a single consistent WAL MVCC snapshot until the context exits."""
+        self._check_pid()
         self.nsessions += 1
-        with self.cursor() as cur:
-            yield StorageFilesystemSession(self, cur)
+        started_read_tx = False
+        if self._tx_depth == 0 and not self.con.in_transaction:
+            # Start a DEFERRED read transaction and prime the snapshot immediately so later concurrent writes are hidden.
+            def _begin_snapshot() -> None:
+                self.con.execute("BEGIN DEFERRED")
+                try:
+                    self.con.execute("select 1 from fs_blobs limit 0").fetchall()
+                except BaseException:
+                    with suppress(sqlite3.Error):
+                        self.con.execute("ROLLBACK")
+                    raise
+
+            _run_with_sqlite_retry(_begin_snapshot, timeout_seconds=self.lock_timeout_seconds)
+            started_read_tx = True
+        try:
+            with self.cursor() as cur:
+                yield StorageFilesystemSession(self, cur)
+        finally:
+            if started_read_tx:
+                with suppress(sqlite3.Error):
+                    self.con.execute("ROLLBACK")
 
     @contextmanager
     def cursor(self, desc: str | None = "no-desc", /) -> Iterator[sqlite3.Cursor]:
+        self._check_pid()
         self.ncursor += 1
         # if self.ncursor > 1000:
         #     raise Exception(f"Too many cursors {self.ncursor}")
@@ -167,12 +272,29 @@ class StorageFilesystem:
                     )
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        # Never call con.close() on a connection inherited across fork() (POSIX fcntl lock drop hazard).
+        if os.getpid() != self._pid:
+            return
         if DEBUG_STORAGE:
             logger.debug(f"\nsqlite3: cursors={self.ncursor} sessions={self.nsessions}, now closing\n")
+        if not self.read_only:
+            # Best-effort WAL truncate checkpoint on clean shutdown; ignore transient busy if another worker is active.
+            with suppress(sqlite3.Error):
+                self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.con.close()
 
     def __repr__(self) -> str:
-        return f"FilesystemDB({self.basepath!r};{self.file_extension})"
+        return f"FilesystemDB({self.basepath!r};method={self.method!r})"
+
+    def _run_op[X](self, op: Callable[[], X]) -> X:
+        """Run op directly inside an active write_transaction(), or with bounded retry in autocommit mode."""
+        self._check_pid()
+        if self._tx_depth > 0:
+            return op()
+        return _run_with_sqlite_retry(op, timeout_seconds=self.lock_timeout_seconds)
 
     def fetchone(self, sql: str, args: TM[Any], *, desc: str | None = "") -> TM[object] | None:
         def _op() -> TM[object] | None:
@@ -180,7 +302,7 @@ class StorageFilesystem:
                 cur.execute(sql, args)
                 return cur.fetchone()
 
-        return _run_with_sqlite_retry(_op)
+        return self._run_op(_op)
 
     @track_time
     def sizeof(self, key: StorageKey) -> int:
@@ -283,7 +405,7 @@ class StorageFilesystem:
             with self.cursor(f"{key}/insert") as cur:
                 cur.execute(sql, (key, data))
 
-        _run_with_sqlite_retry(_op)
+        self._run_op(_op)
 
     @track_time
     def __delitem__(self, key: StorageKey) -> None:
@@ -295,7 +417,7 @@ class StorageFilesystem:
             with self.cursor(f"{key}/delete") as cur:
                 cur.execute(sql, (key,))
 
-        _run_with_sqlite_retry(_op)
+        self._run_op(_op)
 
         # filename = self.filename_for_key(key)
         # if not os.path.exists(filename):
@@ -321,7 +443,7 @@ class StorageFilesystem:
                 cur.execute(sql)
                 return cur.fetchall()
 
-        rows = _run_with_sqlite_retry(_op)
+        rows = self._run_op(_op)
 
         for row in rows:
             yield row[0]
@@ -363,7 +485,7 @@ explain query plan select sum(1) from fs_blobs where blob_key like 'cm-job-ct-mc
                 cur.execute(sql, (wildcard,))
                 return cur.fetchall()
 
-        res = _run_with_sqlite_retry(_op)
+        res = self._run_op(_op)
         for row in res:
             yield row[0]
 
@@ -450,30 +572,36 @@ class StorageFilesystemSession(StorageFilesystemSessionInterface):
             self.cursor.execute(sql, args)
             return self.cursor.fetchone()
 
-        return _run_with_sqlite_retry(_op)
+        return self.db._run_op(_op)
 
     def get_one(self, key: StorageKey) -> object:
-        return get_one(self.cursor, key, self.db.method)
+        return get_one(self.cursor, key, self.db.method, timeout_seconds=self.db.lock_timeout_seconds)
 
     def list_all_transform[X](
         self, my_x2key: Callable[[X], StorageKey], my_key2x: Callable[[StorageKey], X], pattern: str, /
     ) -> list[X]:
-        ...
-
         pattern = my_x2key(pattern)  # type: ignore
         # language=sqlite
         sql = """
             select blob_key from fs_blobs where blob_key glob ? 
         """
 
-        def _op() -> list[X]:
+        def _op() -> list[tuple[StorageKey]]:
             self.cursor.execute(sql, (pattern,))
-            return [my_key2x(row[0]) for row in self.cursor]
+            return self.cursor.fetchall()
 
-        return _run_with_sqlite_retry(_op)
+        # Materialize SQLite rows before applying user callback so retries never double-invoke my_key2x.
+        rows = self.db._run_op(_op)
+        return [my_key2x(row[0]) for row in rows]
 
 
-def get_one(cursor: sqlite3.Cursor, key: StorageKey, method: str):
+def get_one(
+    cursor: sqlite3.Cursor,
+    key: StorageKey,
+    method: str,
+    *,
+    timeout_seconds: float = SQLITE_DEFAULT_LOCK_TIMEOUT_SECONDS,
+):
     if trace_queries:
         logger.debug("R %s" % str(key))
 
@@ -486,7 +614,7 @@ def get_one(cursor: sqlite3.Cursor, key: StorageKey, method: str):
         cursor.execute(sql, (key,))
         return cursor.fetchone()
 
-    blob_value_ = _run_with_sqlite_retry(_op)
+    blob_value_ = _run_with_sqlite_retry(_op, timeout_seconds=timeout_seconds)
     if blob_value_ is None:
         raise KeyError(key)
     (data,) = blob_value_
