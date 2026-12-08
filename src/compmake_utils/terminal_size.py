@@ -31,11 +31,15 @@ def getTerminalSize():
     if not cr:
         try:
             fd = os.open(os.ctermid(), os.O_RDONLY)
-            cr = ioctl_GWINSZ(fd)
-            # noinspection PyTypeChecker
-            os.close(fd)
-        except:
-            cr = (25, 80)
+            try:
+                cr = ioctl_GWINSZ(fd)
+            finally:
+                # noinspection PyTypeChecker
+                os.close(fd)
+        except Exception:
+            cr = None
+    if not cr:
+        cr = (25, 80)
 
     columns = int(cr[1])
     lines = int(cr[0])
@@ -55,8 +59,10 @@ def ioctl_GWINSZ(fd):
         import struct
         import termios
 
+        # struct winsize is 4 unsigned shorts (8 bytes: ws_row, ws_col, ws_xpixel, ws_ypixel);
+        # Python 3.14+ raises SystemError if the input buffer is shorter than 8 bytes.
         # noinspection PyTypeChecker
-        s = fcntl.ioctl(fd, termios.TIOCGWINSZ, "1234")
-        return struct.unpack("hh", s)
-    except:
+        s = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        return struct.unpack("HHHH", s)[:2]
+    except Exception:
         return None

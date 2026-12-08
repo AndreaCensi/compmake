@@ -32,6 +32,7 @@ compmake_tests.test_progress
 compmake_tests.test_stats
 compmake_tests.test_storage
 compmake_tests.test_syntax
+compmake_tests.test_terminal_size
 compmake_tests.test_unpickable_result
 compmake_tests.test_values_interpretation
 compmake_tests.test_with_sti
